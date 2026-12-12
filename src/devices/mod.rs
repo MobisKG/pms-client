@@ -339,7 +339,6 @@ pub fn scanner_to_check() -> Option<DeviceView> {
 }
 
 /// True when a real scanner added on this computer is plugged in.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn scanner_paired() -> bool {
     with(|s| {
         s.seen.iter().any(|d| {
@@ -353,7 +352,6 @@ pub fn scanner_paired() -> bool {
 }
 
 /// True while another program holds the scanner.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn scanner_held() -> bool {
     with(|s| s.holder.is_some())
 }

@@ -62,7 +62,35 @@ pub fn init() {
 }
 
 pub fn list_devices() -> Result<Vec<CameraInfo>, CaptureError> {
-    Ok(nokhwa::query(backend())?)
+    let found = nokhwa::query(backend())?;
+    #[cfg(target_os = "linux")]
+    let found = found.into_iter().filter_map(with_usb_ids).collect();
+    Ok(found)
+}
+
+/// nokhwa says nothing about the device behind /dev/videoN: adds the node and the USB ids, written as Windows
+/// writes them, and drops the extra nodes a camera has for metadata.
+#[cfg(target_os = "linux")]
+fn with_usb_ids(info: CameraInfo) -> Option<CameraInfo> {
+    let CameraIndex::Index(n) = info.index() else {
+        return Some(info);
+    };
+    let sys = PathBuf::from(format!("/sys/class/video4linux/video{n}"));
+    let read = |p: &str| std::fs::read_to_string(sys.join(p)).map(|s| s.trim().to_string());
+    if read("index").is_ok_and(|i| i != "0") {
+        return None;
+    }
+    // "device" is the USB interface, the ids are one level up.
+    let ids = match (read("device/../idVendor"), read("device/../idProduct")) {
+        (Ok(vid), Ok(pid)) => format!(" vid_{vid}&pid_{pid}"),
+        _ => String::new(),
+    };
+    Some(CameraInfo::new(
+        &info.human_name(),
+        info.description(),
+        &format!("/dev/video{n}{ids}"),
+        info.index().clone(),
+    ))
 }
 
 /// Matches by VID/PID in the device path (hex on Windows/Linux, decimal on macOS), then by name.
@@ -171,7 +199,6 @@ pub struct DeviceSource {
     name: String,
     /// Device path of a Plustek scanner, whose lamp is switched per scan.
     lamp: Option<String>,
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     beep: bool,
 }
 
@@ -199,7 +226,7 @@ impl DeviceSource {
         Ok(Self {
             cam: std::mem::ManuallyDrop::new(cam),
             name: info.human_name(),
-            lamp: (plustek && cfg!(any(windows, target_os = "macos"))).then(|| info.misc()),
+            lamp: plustek.then(|| info.misc()),
             beep: cfg.beep,
         })
     }
@@ -207,18 +234,24 @@ impl DeviceSource {
 
 pub fn is_plustek(info: &CameraInfo) -> bool {
     let id = info.misc().to_ascii_lowercase();
-    // Windows gives a device path; macOS the hex of location, vendor and product.
+    // Windows gives a device path, and Linux ids are written the same way; macOS the hex of location, vendor and product.
     id.contains("vid_07b3") || (cfg!(target_os = "macos") && id.ends_with("07b31505"))
 }
 
 /// Iris is the exposure here. Plustek's own 50 clips a fifth of a passport page to white on video frames; 40 clips 2%.
 const PLUSTEK_IRIS: i64 = 40;
 
+/// Linux offers the absolute iris only by its own number (V4L2_CID_IRIS_ABSOLUTE), in tens of the Windows value.
+#[cfg(target_os = "linux")]
+const IRIS: (KnownCameraControl, i64) = (KnownCameraControl::Other(0x009a_0911), PLUSTEK_IRIS / 10);
+#[cfg(windows)]
+const IRIS: (KnownCameraControl, i64) = (KnownCameraControl::Iris, PLUSTEK_IRIS);
+
 /// The image controls Plustek's own software sets for a white-light scan (Camera.ini, CameraProp-2M-White).
 #[cfg(not(target_os = "macos"))]
 fn apply_plustek_controls(cam: &mut Camera) {
     let wanted = [
-        (KnownCameraControl::Iris, PLUSTEK_IRIS),
+        IRIS,
         (KnownCameraControl::Gamma, 64),
         (KnownCameraControl::Brightness, 128),
         (KnownCameraControl::Saturation, 13),
@@ -276,7 +309,6 @@ impl FrameSource for DeviceSource {
 
     fn lamp(&mut self, on: bool) {
         let Some(path) = &self.lamp else { return };
-        #[cfg(any(windows, target_os = "macos"))]
         match crate::plustek::lamp(path, on) {
             Ok(()) => {
                 tracing::info!(on, "scanner lamp switched");
@@ -289,12 +321,9 @@ impl FrameSource for DeviceSource {
                 "cannot switch the scanner lamp, the scan will be dark: {e:#}"
             ),
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = (path, on);
     }
 
     fn done(&mut self) {
-        #[cfg(any(windows, target_os = "macos"))]
         if self.beep
             && let Some(path) = &self.lamp
             && let Err(e) = crate::plustek::beep(path)
@@ -305,7 +334,6 @@ impl FrameSource for DeviceSource {
 
     fn check(&mut self) -> Result<(), String> {
         self.frame().map_err(|e| e.to_string())?;
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(path) = &self.lamp {
             crate::plustek::probe(path).map_err(|e| format!("the lamp does not answer: {e:#}"))?;
         }

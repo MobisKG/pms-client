@@ -10,7 +10,6 @@ mod holder;
 mod imaging;
 mod ipc;
 mod link;
-#[cfg(any(windows, target_os = "macos"))]
 mod plustek;
 mod queue;
 mod remote_log;

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[cfg_attr(windows, path = "plustek/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "plustek/macos.rs")]
+#[cfg_attr(target_os = "linux", path = "plustek/linux.rs")]
 mod bus;
 
 use bus::Bus;
