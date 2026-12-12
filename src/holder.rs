@@ -92,7 +92,7 @@ fn using_camera() -> Vec<String> {
 
 /// Lowercase process names without the .exe suffix.
 #[cfg(windows)]
-pub fn running_processes() -> Vec<String> {
+fn running_processes() -> Vec<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -122,7 +122,7 @@ pub fn running_processes() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-pub fn running_processes() -> Vec<String> {
+fn running_processes() -> Vec<String> {
     Vec::new()
 }
 

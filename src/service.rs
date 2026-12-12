@@ -11,47 +11,65 @@ use crate::api::{self, AgentState, PairingState};
 use crate::config::Config;
 use crate::ipc::{self, Request, Snapshot, View};
 use crate::link::{self, Server};
+use crate::queue::Queue;
 use crate::texts::{self, Lang};
 
 static VIEW: Mutex<View> = Mutex::new(View::Starting);
 static FOCUS: AtomicU64 = AtomicU64::new(0);
 static WINDOW: Mutex<Option<Child>> = Mutex::new(None);
-static CFG: Mutex<Option<Config>> = Mutex::new(None);
+/// What the person at the desk answered to `View::Confirm`.
+static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
 
 fn set_view(v: View) {
     *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
-pub fn run(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
-    let Some(listener) = crate::desktop::single_instance() else {
+pub fn run(cfg: &'static Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
+    let Some(listener) = crate::desktop::single_instance()? else {
         return Ok(());
     };
-    let token = ipc::issue_token()?;
-    *CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+    if let Some(how) = std::env::var_os(crate::supervisor::LAST_EXIT) {
+        tracing::error!("the previous run of the service ended badly: {how:?}");
+    }
+    crate::updater::startup();
+    let token = ipc::issue_token(listener.local_addr()?.port())?;
+    // Before anything slow: a second launch asks this copy to show itself.
+    ipc::serve(listener, token, handle);
     crate::desktop::autostart();
     crate::updater::ask_first(window_open);
-    crate::devices::start(crate::devices_file(&cfg), fake_camera.is_some());
-    ipc::serve(listener, token, handle);
+    crate::devices::start(crate::devices_file(cfg), fake_camera.is_some());
 
-    let paired = matches!(AgentState::load(&cfg.server.state_file), Ok(Some(_)));
-    std::thread::Builder::new().name("pairing".into()).spawn({
-        let cfg = cfg.clone();
-        move || controller(cfg, fake_camera)
-    })?;
+    link::on_revoked(show_window);
+    let state = AgentState::load(&cfg.server.state_file);
+    let paired = matches!(&state, Ok(Some(s)) if s.confirmed);
+    if matches!(state, Ok(None))
+        && let Ok(queue) = Queue::open(&cfg.server.queue_dir, cfg.server.max_queue)
+    {
+        queue.settle(None);
+    }
+    crate::supervisor::worker("pairing", move || controller(cfg, fake_camera))?;
     // Nothing to do here until someone scans the QR: show it straight away. Also right after a
     // restart the person asked for from the window.
     if !paired || !tray::AVAILABLE || std::env::var_os(crate::desktop::SHOW_WINDOW).is_some() {
         show_window();
     }
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), home = %crate::desktop::home().display(), "RoomsClient service started");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "RoomsClient service started"
+    );
     tray::run(texts::lang())
 }
 
 /// Pairs by QR when there is no identity yet, then runs the agent for good.
-fn controller(cfg: Config, fake_camera: Option<PathBuf>) {
+fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
     let state = loop {
         match AgentState::load(&cfg.server.state_file) {
-            Ok(Some(state)) => break state,
+            Ok(Some(state)) if state.confirmed => break state,
+            // Also after a restart in the middle of the question.
+            Ok(Some(state)) => match confirm(cfg, state) {
+                Some(state) => break state,
+                None => continue,
+            },
             Ok(None) => {}
             Err(e) => tracing::error!("agent state unreadable, pairing anew: {e:#}"),
         }
@@ -83,22 +101,73 @@ fn controller(cfg: Config, fake_camera: Option<PathBuf>) {
             if let Err(e) = state.save(&cfg.server.state_file) {
                 tracing::error!("cannot save agent state: {e:#}");
             }
-            tracing::info!(agent_id = state.agent_id, "paired by QR");
-            break state;
+            // Any phone that saw the code could have scanned it: whose passports go where is for this desk to say.
+            if let Some(state) = confirm(cfg, state) {
+                tracing::info!(agent_id = state.agent_id, "paired by QR");
+                break state;
+            }
         }
     };
 
-    set_view(View::Paired {
-        property: state
-            .property_name
-            .clone()
-            .unwrap_or_else(|| format!("#{}", state.property_id)),
-        computer: state.name.clone(),
-    });
     let api = api::Api::new(&cfg.server.url, &state.token);
-    if let Err(e) = crate::agent::start(cfg, api, fake_camera) {
-        tracing::error!("agent failed to start: {e:#}");
+    loop {
+        let started = crate::agent::start(cfg, api.clone(), state.property_id, fake_camera.clone());
+        match started {
+            Ok(()) => break,
+            Err(e) => {
+                tracing::error!("agent failed to start: {e:#}");
+                set_view(View::Broken {
+                    error: format!("{e:#}"),
+                });
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
     }
+    set_view(View::Paired {
+        property: property_title(&state),
+        computer: state.name,
+    });
+}
+
+fn property_title(state: &AgentState) -> String {
+    state
+        .property_name
+        .clone()
+        .unwrap_or_else(|| format!("#{}", state.property_id))
+}
+
+/// Asks at this computer whether the property is the right one; on "no" the server forgets the pairing.
+fn confirm(cfg: &Config, mut state: AgentState) -> Option<AgentState> {
+    *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    set_view(View::Confirm {
+        property: property_title(&state),
+    });
+    show_window();
+    let yes = loop {
+        if let Some(a) = ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            break a;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    set_view(View::Starting);
+    if yes {
+        state.confirmed = true;
+        if let Err(e) = state.save(&cfg.server.state_file) {
+            tracing::error!("cannot save agent state: {e:#}");
+        }
+        return Some(state);
+    }
+    tracing::warn!(
+        property_id = state.property_id,
+        "pairing declined at this computer"
+    );
+    if let Err(e) = api::Api::new(&cfg.server.url, &state.token).unpair() {
+        tracing::warn!("unpair failed, forgetting the token anyway: {e}");
+    }
+    if let Err(e) = AgentState::forget(&cfg.server.state_file) {
+        tracing::error!("cannot remove agent state: {e}");
+    }
+    None
 }
 
 fn snapshot() -> Snapshot {
@@ -113,6 +182,8 @@ fn snapshot() -> Snapshot {
         }
         .into(),
         queue: l.queue,
+        last_scan: l.last_scan,
+        clock_off: link::clock_off(),
         devices: crate::devices::list()
             .into_iter()
             .map(|d| ipc::Device {
@@ -158,6 +229,18 @@ fn handle(request: Request) -> serde_json::Value {
             sign_out(false);
             ok
         }
+        Request::ConfirmPairing { yes } => {
+            *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(yes);
+            ok
+        }
+        Request::Reload => {
+            std::thread::spawn(|| {
+                // After the answer has gone out.
+                std::thread::sleep(Duration::from_millis(300));
+                crate::supervisor::restart("paired anew", true);
+            });
+            ok
+        }
         Request::ApplyUpdate => {
             crate::updater::apply_now();
             ok
@@ -169,23 +252,59 @@ fn handle(request: Request) -> serde_json::Value {
 /// Unpairs (or only forgets a token the server already dropped) and starts over with a new QR.
 fn sign_out(tell_server: bool) {
     set_view(View::SigningOut);
-    let Some(cfg) = CFG.lock().ok().and_then(|c| c.clone()) else {
+    let Some(cfg) = Config::current() else {
         return;
     };
     std::thread::spawn(move || {
-        if tell_server
-            && let Ok(Some(state)) = AgentState::load(&cfg.server.state_file)
-            && let Err(e) = api::Api::new(&cfg.server.url, &state.token).unpair()
-        {
-            tracing::warn!("unpair failed, forgetting the token anyway: {e}");
+        if tell_server && let Ok(Some(state)) = AgentState::load(&cfg.server.state_file) {
+            let api = api::Api::new(&cfg.server.url, &state.token);
+            last_send(cfg, &api);
+            if let Err(e) = api.unpair() {
+                tracing::warn!("unpair failed, forgetting the token anyway: {e}");
+            }
         }
         if let Err(e) = AgentState::forget(&cfg.server.state_file) {
             tracing::error!("cannot remove agent state: {e}");
         }
-        close_window();
         // A fresh process is the simplest way to stop every agent thread and show a new QR.
-        crate::updater::restart();
+        crate::supervisor::restart("sign out", false);
+        std::process::exit(1);
     });
+}
+
+/// Passports still waiting belong to the hotel being left: sent now if the server takes them, deleted otherwise.
+fn last_send(cfg: &Config, api: &api::Api) {
+    let Ok(queue) = Queue::open(&cfg.server.queue_dir, cfg.server.max_queue) else {
+        return;
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    for item in queue.all() {
+        if std::time::Instant::now() >= until
+            || crate::agent::send_queued(api, &queue, &item).is_err()
+        {
+            break;
+        }
+        queue.remove(&item);
+    }
+    let left = queue.len();
+    if left > 0 {
+        tracing::warn!(left, "signing out with unsent scans, deleting them");
+    }
+    queue.clear();
+}
+
+/// For the uninstaller: the hotel forgets this computer and the waiting scans go.
+pub fn wipe(cfg: &Config) -> anyhow::Result<()> {
+    if let Some(state) = AgentState::load(&cfg.server.state_file)? {
+        let api = api::Api::new(&cfg.server.url, &state.token);
+        last_send(cfg, &api);
+        if let Err(e) = api.unpair() {
+            tracing::warn!("unpair failed: {e}");
+        }
+        AgentState::forget(&cfg.server.state_file)?;
+    }
+    Queue::open(&cfg.server.queue_dir, cfg.server.max_queue)?.clear();
+    Ok(())
 }
 
 /// Opens the window process, or brings the open one forward.
@@ -197,8 +316,9 @@ pub fn show_window() {
         FOCUS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let spawned = std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).arg("window").spawn());
+    let spawned = std::process::Command::new(crate::desktop::exe())
+        .arg("window")
+        .spawn();
     match spawned {
         Ok(child) => *window = Some(child),
         Err(e) => tracing::error!("cannot open the window: {e}"),
@@ -213,7 +333,7 @@ fn window_open() -> bool {
         .unwrap_or(false)
 }
 
-fn close_window() {
+pub fn close_window() {
     if let Some(mut child) = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = child.kill();
         let _ = child.wait();

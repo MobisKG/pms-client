@@ -7,9 +7,12 @@ use eframe::egui;
 
 use crate::devices::Status;
 use crate::ipc::{self, Device, Request, Snapshot, View};
+use crate::link::ScanState;
 use crate::texts::{self, Lang, t};
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x1c, 0x96, 0x9b);
+
+const RED: egui::Color32 = egui::Color32::from_rgb(0xb4, 0x3c, 0x2a);
 
 /// Fire and forget: the next snapshot shows the effect.
 fn send(request: Request) {
@@ -23,7 +26,7 @@ fn send(request: Request) {
 pub fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     software_rendering();
-    let snap: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
+    let snap: Arc<Mutex<Option<Arc<Snapshot>>>> = Arc::new(Mutex::new(None));
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     std::thread::Builder::new().name("poll".into()).spawn({
         let snap = snap.clone();
@@ -36,7 +39,7 @@ pub fn run() -> anyhow::Result<()> {
                 {
                     Ok(s) => {
                         misses = 0;
-                        *snap.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                        *snap.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(s));
                         if let Some(ctx) =
                             ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
@@ -87,7 +90,9 @@ pub fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             *ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            let mut look = egui::Visuals::light();
+            look.weak_text_color = Some(egui::Color32::from_gray(0x6b));
+            cc.egui_ctx.set_visuals(look);
             Ok(Box::new(Window {
                 snap,
                 lang,
@@ -115,7 +120,7 @@ fn software_rendering() {
 }
 
 struct Window {
-    snap: Arc<Mutex<Option<Snapshot>>>,
+    snap: Arc<Mutex<Option<Arc<Snapshot>>>>,
     lang: Lang,
     confirm: bool,
     forgetting: Option<String>,
@@ -142,25 +147,54 @@ impl eframe::App for Window {
                 ui.heading(egui::RichText::new(t(l, "title")).strong());
             });
             ui.add_space(12.0);
-            let view = snap.as_ref().map(|s| s.view.clone()).unwrap_or_default();
+            let starting = View::default();
+            let view = snap.as_ref().map_or(&starting, |s| &s.view);
             match view {
                 View::Starting | View::SigningOut => {
+                    let leaving = matches!(view, View::SigningOut);
                     ui.vertical_centered(|ui| {
                         ui.add_space(80.0);
                         ui.spinner();
-                        ui.label(t(l, "starting"));
+                        ui.label(t(l, if leaving { "signing_out" } else { "starting" }));
                     });
                 }
                 View::NoServer { error } => {
                     ui.vertical_centered(|ui| {
                         ui.add_space(80.0);
-                        ui.spinner();
                         ui.label(t(l, "no_server")).on_hover_text(error);
+                    });
+                }
+                View::Broken { error } => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.label(egui::RichText::new(t(l, "broken")).color(RED));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(error).weak().small());
+                    });
+                }
+                View::Confirm { property } => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        ui.label(t(l, "confirm_ask"));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(property).strong().size(20.0));
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new(t(l, "confirm_why")).weak());
+                        ui.add_space(16.0);
+                        let yes = egui::RichText::new(t(l, "confirm_yes"));
+                        let yes = egui::Button::new(yes.color(egui::Color32::WHITE)).fill(ACCENT);
+                        if ui.add(yes).clicked() {
+                            send(Request::ConfirmPairing { yes: true });
+                        }
+                        ui.add_space(6.0);
+                        if ui.button(t(l, "confirm_no")).clicked() {
+                            send(Request::ConfirmPairing { yes: false });
+                        }
                     });
                 }
                 View::Qr { qr, code } => {
                     ui.vertical_centered(|ui| {
-                        qr_image(ui, &qr, 260.0);
+                        qr_image(ui, qr, 260.0);
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(format!("{}: {}", t(l, "code"), code))
@@ -175,7 +209,7 @@ impl eframe::App for Window {
                 }
                 View::Paired { property, computer } => {
                     if let Some(s) = &snap {
-                        self.paired(ui, s, &property, &computer);
+                        self.paired(ui, s, property, computer);
                     }
                 }
             }
@@ -255,7 +289,9 @@ impl Window {
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
                 ui.label(egui::RichText::new(t(l, "property")).weak());
-                ui.label(egui::RichText::new(property).strong().size(16.0));
+                // Cut to the window's width, the whole name in the tooltip: a long one would push the buttons out.
+                let name = egui::RichText::new(property).strong().size(16.0);
+                ui.add(egui::Label::new(name).truncate());
                 ui.end_row();
                 ui.label(egui::RichText::new(t(l, "server")).weak());
                 ui.horizontal(|ui| {
@@ -271,14 +307,40 @@ impl Window {
                     ui.end_row();
                 }
                 ui.label(egui::RichText::new(t(l, "device")).weak());
-                ui.label(computer);
+                ui.add(egui::Label::new(computer).truncate());
                 ui.end_row();
+                if let Some(s) = &snap.last_scan {
+                    ui.label(egui::RichText::new(t(l, "last_scan")).weak());
+                    let at = s.at.with_timezone(&chrono::Local).format("%H:%M");
+                    let how = match s.state {
+                        ScanState::Waiting => "scan_waiting",
+                        ScanState::Sent => "scan_sent",
+                        ScanState::Rejected => "scan_rejected",
+                        ScanState::Failed => "scan_failed",
+                    };
+                    let text = egui::RichText::new(format!("{at} · {}", t(l, how)));
+                    let bad = matches!(s.state, ScanState::Rejected | ScanState::Failed);
+                    let text = if bad { text.color(RED) } else { text };
+                    ui.add(egui::Label::new(text).wrap());
+                    ui.end_row();
+                }
             });
+        if let Some(e) = snap.last_scan.as_ref().and_then(|s| s.error.as_ref()) {
+            ui.label(egui::RichText::new(t(l, crate::capture::advice(e))).color(RED))
+                .on_hover_text(e);
+        }
+        if snap.clock_off {
+            ui.label(egui::RichText::new(t(l, "clock_off")).color(RED));
+        }
         ui.add_space(16.0);
         self.devices(ui, &snap.devices);
         ui.add_space(16.0);
         if self.confirm {
             ui.label(t(l, "sign_out_ask"));
+            if snap.queue > 0 {
+                let unsent = t(l, "sign_out_unsent").replace("{n}", &snap.queue.to_string());
+                ui.label(egui::RichText::new(unsent).color(RED));
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add(
@@ -318,9 +380,10 @@ impl Window {
             .max_height(220.0)
             .show(ui, |ui| {
                 for d in list {
-                    let d = d.clone();
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let advice = d.error.as_deref().map(crate::capture::advice);
+                        let busy = advice == Some("err_busy");
                         let (dot, text) = match (d.paired, d.status) {
                             (_, Status::NeedsDriver) => (
                                 egui::Color32::from_rgb(0xc8, 0x8a, 0x12),
@@ -337,7 +400,7 @@ impl Window {
                             (true, Status::Disconnected) => {
                                 (egui::Color32::GRAY, t(l, "st_disconnected"))
                             }
-                            (true, _) if d.busy_with.is_some() => {
+                            (true, Status::Error) if d.busy_with.is_some() || busy => {
                                 (egui::Color32::from_rgb(0xc4, 0x3d, 0x2e), t(l, "st_busy"))
                             }
                             (true, Status::Error) => {
@@ -351,11 +414,7 @@ impl Window {
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&d.name).strong());
                                 let kind = t(l, &format!("kind_{}", d.kind));
-                                let status = ui.label(
-                                    egui::RichText::new(format!("{kind} · {text}"))
-                                        .weak()
-                                        .small(),
-                                );
+                                let status = ui.label(format!("{kind} · {text}"));
                                 if let Some(e) = &d.error {
                                     status.on_hover_text(e);
                                 }
@@ -401,6 +460,8 @@ impl Window {
                                 egui::RichText::new(t(l, "busy_with").replace("{app}", app))
                                     .small(),
                             );
+                        } else if let (Status::Error, Some(key)) = (d.status, advice) {
+                            ui.label(egui::RichText::new(t(l, key)).small());
                         }
                         if d.status == Status::NeedsDriver {
                             match &d.download {

@@ -20,6 +20,8 @@ pub enum CaptureError {
     },
     #[error("camera error: {0}")]
     Camera(#[from] nokhwa::NokhwaError),
+    #[error("the lamp does not answer: {0}")]
+    Lamp(String),
     #[error("fake camera: {0}")]
     Fake(String),
 }
@@ -29,12 +31,14 @@ pub trait FrameSource {
     fn frame(&mut self) -> Result<RgbImage, CaptureError>;
     fn describe(&self) -> String;
     /// Scanner lamp around one capture; sources without one ignore it.
-    fn lamp(&mut self, _on: bool) {}
+    fn lamp(&mut self, _on: bool) -> Result<(), CaptureError> {
+        Ok(())
+    }
     /// Tells the person at the desk the page is taken.
     fn done(&mut self) {}
     /// Proof that a scan would work now: a frame comes, and whatever else the source needs answers.
-    fn check(&mut self) -> Result<(), String> {
-        self.frame().map(|_| ()).map_err(|e| e.to_string())
+    fn check(&mut self) -> Result<(), CaptureError> {
+        self.frame().map(|_| ())
     }
     /// False when an idle open source must be closed after each scan.
     fn may_stay_open(&self) -> bool {
@@ -62,6 +66,10 @@ pub fn init() {
 }
 
 pub fn list_devices() -> Result<Vec<CameraInfo>, CaptureError> {
+    // Our threads never end, and without a pool of its own each listing would leave its Apple objects behind.
+    #[cfg(target_os = "macos")]
+    let found = objc2::rc::autoreleasepool(|_| nokhwa::query(backend()))?;
+    #[cfg(not(target_os = "macos"))]
     let found = nokhwa::query(backend())?;
     #[cfg(target_os = "linux")]
     let found = found.into_iter().filter_map(with_usb_ids).collect();
@@ -220,8 +228,11 @@ impl DeviceSource {
         if cfg.manual_exposure {
             apply_manual_controls(&mut cam, cfg);
         }
-        cam.open_stream()
-            .inspect_err(|e| tracing::warn!("stream start failed: {e:?}"))?;
+        if let Err(e) = cam.open_stream() {
+            tracing::warn!("stream start failed: {e:?}");
+            release(cam);
+            return Err(e.into());
+        }
         tracing::info!(device = %info.human_name(), format = %cam.camera_format(), "camera opened");
         Ok(Self {
             cam: std::mem::ManuallyDrop::new(cam),
@@ -307,20 +318,22 @@ impl FrameSource for DeviceSource {
         format!("{} ({})", self.name, self.cam.camera_format())
     }
 
-    fn lamp(&mut self, on: bool) {
-        let Some(path) = &self.lamp else { return };
-        match crate::plustek::lamp(path, on) {
-            Ok(()) => {
-                tracing::info!(on, "scanner lamp switched");
-                if on {
-                    std::thread::sleep(crate::plustek::LAMP_SETTLE);
-                }
-            }
-            Err(e) => tracing::warn!(
-                on,
-                "cannot switch the scanner lamp, the scan will be dark: {e:#}"
-            ),
+    fn lamp(&mut self, on: bool) -> Result<(), CaptureError> {
+        let Some(path) = &self.lamp else {
+            return Ok(());
+        };
+        // The bus now and then misses a request: once more before giving the scan up.
+        let switched = crate::plustek::lamp(path, on).or_else(|e| {
+            tracing::warn!(on, "scanner lamp did not switch, trying again: {e:#}");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            crate::plustek::lamp(path, on)
+        });
+        switched.map_err(|e| CaptureError::Lamp(format!("{e:#}")))?;
+        tracing::info!(on, "scanner lamp switched");
+        if on {
+            std::thread::sleep(crate::plustek::LAMP_SETTLE);
         }
+        Ok(())
     }
 
     fn done(&mut self) {
@@ -332,24 +345,26 @@ impl FrameSource for DeviceSource {
         }
     }
 
-    fn check(&mut self) -> Result<(), String> {
-        self.frame().map_err(|e| e.to_string())?;
+    fn check(&mut self) -> Result<(), CaptureError> {
+        self.frame()?;
         if let Some(path) = &self.lamp {
-            crate::plustek::probe(path).map_err(|e| format!("the lamp does not answer: {e:#}"))?;
+            crate::plustek::probe(path).map_err(|e| CaptureError::Lamp(format!("{e:#}")))?;
         }
         Ok(())
     }
 
     /// nokhwa queues macOS frames without a limit while nobody reads them: about 1 GB a minute, and the next
-    /// scan would get the oldest of them.
+    /// scan would get the oldest of them. On Linux an idle stream only holds USB bandwidth.
     fn may_stay_open(&self) -> bool {
-        !cfg!(target_os = "macos")
+        !cfg!(any(target_os = "macos", target_os = "linux"))
     }
 }
 
 impl Drop for DeviceSource {
     fn drop(&mut self) {
-        self.lamp(false);
+        if let Err(e) = self.lamp(false) {
+            tracing::warn!("the scanner lamp may have stayed on: {e}");
+        }
         let _ = self.cam.stop_stream();
         // SAFETY: taken once, the field is never touched after drop.
         release(unsafe { std::mem::ManuallyDrop::take(&mut self.cam) });
@@ -421,19 +436,43 @@ impl FrameSource for FakeSource {
     }
 }
 
-/// Media Foundation answers these when another program already streams from the camera.
-const BUSY_CODES: [&str; 3] = ["0xC00D3704", "0xC00D3E85", "0x80070020"];
+/// Media Foundation answers these when another program already streams from the camera; the last one is
+/// Linux's EBUSY.
+const BUSY_CODES: [&str; 4] = ["0xC00D3704", "0xC00D3E85", "0x80070020", "(os error 16)"];
+
+fn is_busy(error: &str) -> bool {
+    BUSY_CODES.iter().any(|c| error.contains(c))
+}
+
+/// What went wrong, as a key of `texts`: the person at the desk gets advice, not the library's English.
+pub fn advice(error: &str) -> &'static str {
+    let has = |s: &str| error.contains(s);
+    if is_busy(error) || error.starts_with("busy") {
+        "err_busy"
+    } else if has("queue is full") {
+        "err_queue"
+    } else if has("cannot save the scan") {
+        "err_disk"
+    } else if has("lamp does not answer") {
+        "err_lamp"
+    } else if has("scanner not found") {
+        "err_not_found"
+    } else if has("does not answer") || has("timed out") {
+        "err_silent"
+    } else {
+        "err_camera"
+    }
+}
 
 /// When a camera error means "someone else holds the camera": Some(the program, if a known one runs).
 pub fn busy(error: &str) -> Option<Option<String>> {
-    if !BUSY_CODES.iter().any(|c| error.contains(c)) {
+    if !is_busy(error) {
         return None;
     }
     let holder = crate::holder::after_busy();
     tracing::warn!(
         holder = holder.as_deref().unwrap_or("unknown"),
-        "the scanner camera is busy: another program streams from it, close that program; running: {}",
-        crate::holder::running_processes().join(", ")
+        "the scanner camera is busy: another program streams from it, close that program"
     );
     Some(holder)
 }
@@ -442,10 +481,23 @@ pub fn busy(error: &str) -> Option<Option<String>> {
 mod busy_tests {
     #[test]
     fn only_busy_codes_count() {
-        assert_eq!(
-            super::busy("camera error: Could not capture frame: x (0xC00D3704)"),
-            Some(None)
-        );
+        assert!(super::is_busy(
+            "camera error: Could not capture frame: x (0xC00D3704)"
+        ));
         assert_eq!(super::busy("scanner not found"), None);
+    }
+
+    #[test]
+    fn errors_get_the_right_advice() {
+        use super::{CaptureError, advice};
+        let lamp = CaptureError::Lamp("no such device".into()).to_string();
+        assert_eq!(advice(&lamp), "err_lamp");
+        assert_eq!(advice("busy: held by Zoom"), "err_busy");
+        assert_eq!(advice("the scanner does not answer"), "err_silent");
+        assert_eq!(
+            advice("cannot save the scan: upload queue is full"),
+            "err_queue"
+        );
+        assert_eq!(advice("camera error: whatever"), "err_camera");
     }
 }

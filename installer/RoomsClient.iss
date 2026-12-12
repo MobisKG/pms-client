@@ -35,6 +35,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 ru.Launch=Запустить RoomsClient
 en.Launch=Launch RoomsClient
+ru.WipeData=Удалить и данные программы?%n%nКомпьютер будет отвязан от отеля, а неотправленные сканы паспортов, журналы и настройки удалены. Если вы переустанавливаете программу, нажмите «Нет».
+en.WipeData=Delete the program's data too?%n%nThis computer will be unpaired from the hotel; unsent passport scans, logs and settings will be deleted. If you are reinstalling, choose No.
 
 [Files]
 Source: "..\stage\RoomsClient.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,7 +52,7 @@ Filename: "{app}\RoomsClient.exe"; Description: "{cm:Launch}"; Flags: nowait pos
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM RoomsClient.exe /F"; Flags: runhidden; RunOnceId: "StopRoomsClient"
 
 [UninstallDelete]
-; Leftovers of self-updates. The data in %LOCALAPPDATA%\RoomsClient (pairing, devices) stays for a reinstall.
+; Leftovers of self-updates. The data in %LOCALAPPDATA%\RoomsClient is asked about below.
 Type: filesandordirs; Name: "{app}"
 
 [Registry]
@@ -66,4 +68,19 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM RoomsClient.exe /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(500);
   Result := '';
+end;
+
+// The data folder holds the hotel's token and passport scans not sent yet: kept only for a reinstall.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if SuppressibleMsgBox(CustomMessage('WipeData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
+    Exit;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM RoomsClient.exe /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(500);
+  Exec(ExpandConstant('{app}\RoomsClient.exe'), 'wipe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  DelTree(ExpandConstant('{localappdata}\RoomsClient'), True, True, True);
 end;

@@ -6,3 +6,5 @@
 RoomsClient.toml
 agent-state.json
 *.jpg
+devices.json
+*.tmp

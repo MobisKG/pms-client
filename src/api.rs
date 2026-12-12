@@ -12,6 +12,13 @@ pub struct AgentState {
     pub token: String,
     #[serde(default)]
     pub property_name: Option<String>,
+    /// False while the person at this desk has not agreed to the property that scanned the QR.
+    #[serde(default = "yes")]
+    pub confirmed: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl AgentState {
@@ -50,6 +57,9 @@ pub enum ApiError {
     /// Network trouble or a 5xx: worth retrying later.
     #[error("temporary failure: {0}")]
     Temporary(String),
+    /// 429: the server says when to come back.
+    #[error("too many requests, retry in {0:?}")]
+    Busy(Duration),
     /// The token is no longer accepted: the agent must be paired again.
     #[error("agent is not authorized (revoked or re-paired)")]
     Unauthorized,
@@ -91,6 +101,8 @@ struct Paired {
 struct Heartbeat {
     #[serde(default)]
     commands: Vec<Command>,
+    #[serde(default)]
+    server_time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,8 +153,16 @@ fn check(res: reqwest::blocking::Response) -> Result<reqwest::blocking::Response
     if status.as_u16() == 401 {
         return Err(ApiError::Unauthorized);
     }
+    if status.as_u16() == 429 {
+        let wait = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(30u64);
+        return Err(ApiError::Busy(Duration::from_secs(wait.clamp(1, 600))));
+    }
     let body: String = res.text().unwrap_or_default().chars().take(500).collect();
-    if status.is_server_error() || status.as_u16() == 429 {
+    if status.is_server_error() {
         return Err(ApiError::Temporary(format!("{status}: {body}")));
     }
     Err(ApiError::Rejected {
@@ -168,6 +188,8 @@ pub fn pair(base: &str, code: &str) -> Result<AgentState, ApiError> {
         name: p.name,
         token: p.token,
         property_name: None,
+        // The code was typed at this very computer.
+        confirmed: true,
     })
 }
 
@@ -186,12 +208,39 @@ pub enum PairingState {
     Paired(AgentState),
 }
 
+/// The hotel tells its desks apart by this name, and a new desk with a taken name replaces the old one.
 fn hostname() -> String {
     std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
-        .filter(|h| !h.trim().is_empty())
-        .unwrap_or_else(|| "RoomsClient".into())
+        .or_else(system_name)
+        .map(|h| {
+            h.trim()
+                .trim_end_matches(".local")
+                .chars()
+                .take(100)
+                .collect::<String>()
+        })
+        .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
+        .unwrap_or_else(|| {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            format!("RoomsClient-{}", &id[..6])
+        })
+}
+
+#[cfg(unix)]
+fn system_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the length leaves room for the closing zero.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    (r == 0).then(|| {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    })
+}
+
+#[cfg(not(unix))]
+fn system_name() -> Option<String> {
+    None
 }
 
 pub fn start_pairing(base: &str) -> Result<PairingOffer, ApiError> {
@@ -237,6 +286,7 @@ pub fn poll_pairing(base: &str, offer: &PairingOffer) -> Result<PairingState, Ap
                 name: a.name.unwrap_or_default(),
                 token,
                 property_name: a.property_name,
+                confirmed: false,
             }))
         }
         ("pending", ..) => Ok(PairingState::Pending),
@@ -303,6 +353,9 @@ impl Api {
             }))
             .send()?;
         let hb: Heartbeat = check(res)?.json()?;
+        if let Some(at) = hb.server_time {
+            crate::link::server_time(at);
+        }
         Ok(hb.commands)
     }
 
@@ -372,5 +425,83 @@ impl Api {
             .multipart(form)
             .send()?;
         check(res).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Answers one upload with `head` and returns what the client made of it.
+    fn upload(head: &'static str) -> anyhow::Result<Result<(), ApiError>> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut s, _) = listener.accept()?;
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The closing multipart boundary ends the request.
+            while !got.ends_with(b"--\r\n") {
+                let n = s.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            write!(
+                s,
+                "HTTP/1.1 {head}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        });
+        let answer = Api::new(&base, "token").upload_scan(ScanUpload {
+            scan_id: "a",
+            taken_at: "2026-12-12T10:00:00+00:00",
+            trigger: "lid",
+            command_id: None,
+            file_name: "a.jpg",
+            bytes: b"image".to_vec(),
+            mime: "image/jpeg",
+        });
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server died"))??;
+        Ok(answer)
+    }
+
+    #[test]
+    fn answers_are_told_apart() -> anyhow::Result<()> {
+        assert!(upload("201 Created")?.is_ok());
+        assert!(matches!(
+            upload("401 Unauthorized")?,
+            Err(ApiError::Unauthorized)
+        ));
+        assert!(matches!(
+            upload("503 Service Unavailable")?,
+            Err(ApiError::Temporary(_))
+        ));
+        assert!(matches!(
+            upload("422 Unprocessable Content")?,
+            Err(ApiError::Rejected { status: 422, .. })
+        ));
+        assert!(matches!(
+            upload("429 Too Many Requests\r\nRetry-After: 7")?,
+            Err(ApiError::Busy(d)) if d.as_secs() == 7
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_identity_saved_before_the_question_counts_as_agreed() -> anyhow::Result<()> {
+        let s: AgentState =
+            serde_json::from_str(r#"{"agent_id":1,"property_id":2,"name":"a","token":"t"}"#)?;
+        assert!(s.confirmed);
+        Ok(())
+    }
+
+    #[test]
+    fn the_computer_has_a_name_of_its_own() {
+        assert_ne!(hostname(), "RoomsClient");
+        assert!(!hostname().is_empty());
     }
 }
