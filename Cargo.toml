@@ -1,6 +1,6 @@
 [package]
 name = "rooms-client"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 
 [[bin]]
@@ -33,6 +33,9 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "way
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.28.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

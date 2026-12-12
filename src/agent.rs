@@ -57,7 +57,6 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         ..Health::default()
     }));
 
-    #[cfg(any(windows, target_os = "macos"))]
     let fake_given = fake_camera.is_some();
     let (scan_tx, scan_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -94,7 +93,6 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         updater::spawn(Duration::from_secs(cfg.update.interval_minutes * 60));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     if cfg.camera.lid_scan && !fake_given {
         spawn("lid", {
             let agent = agent.clone();
@@ -231,7 +229,6 @@ impl Agent {
     }
 
     /// Scans by itself each time the glass gets covered; the sensor is re-found after an unplug.
-    #[cfg(any(windows, target_os = "macos"))]
     fn lid_loop(&self) {
         const POLL: Duration = Duration::from_millis(200);
         const RETRY: Duration = Duration::from_secs(10);

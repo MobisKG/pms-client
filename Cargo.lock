@@ -3846,13 +3846,14 @@ dependencies = [
 
 [[package]]
 name = "rooms-client"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "eframe",
  "image",
+ "libc",
  "nokhwa",
  "nusb",
  "qrcode",
