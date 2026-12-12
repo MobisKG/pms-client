@@ -134,13 +134,13 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 /// Sends what has gathered every few seconds; a failed batch goes back to the front of the queue.
-pub fn ship(api: crate::api::Api) {
+pub fn ship(api: &crate::api::Api) {
     loop {
         std::thread::sleep(Duration::from_secs(5));
         loop {
             let mut batch: Vec<Line> = {
                 let Ok(mut buf) = BUFFER.lock() else { break };
-                let n = buf.len().min(BATCH);
+                let n = buf.len().min(BATCH - 1); // room for the line about dropped ones
                 buf.drain(..n).collect()
             };
             let dropped = DROPPED
@@ -163,12 +163,15 @@ pub fn ship(api: crate::api::Api) {
             if batch.is_empty() {
                 break;
             }
-            let full = batch.len() >= BATCH;
+            let full = batch.len() >= BATCH - 1;
             if let Err(e) = api.logs(&batch) {
                 // Not logged through tracing: that line would be shipped too, and fail again.
                 eprintln!("cannot ship logs: {e}");
                 // Refused as it is (or this agent is gone): sending it again would block every later line.
-                if !matches!(e, crate::api::ApiError::Temporary(_)) {
+                if !matches!(
+                    e,
+                    crate::api::ApiError::Temporary(_) | crate::api::ApiError::Busy(_)
+                ) {
                     break;
                 }
                 if let Ok(mut buf) = BUFFER.lock() {

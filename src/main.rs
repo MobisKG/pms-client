@@ -14,6 +14,7 @@ mod plustek;
 mod queue;
 mod remote_log;
 mod service;
+mod supervisor;
 mod texts;
 mod updater;
 mod window;
@@ -34,9 +35,9 @@ use config::Config;
     about = "Rooms KG client for the reception desk: document scanner agent"
 )]
 struct Cli {
-    /// Path to the TOML config; defaults are used when the file is missing.
-    #[arg(long, global = true, default_value = "RoomsClient.toml")]
-    config: PathBuf,
+    /// Path to the TOML config [default: RoomsClient.toml in the program's data folder, if there is one].
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     /// Replay frames from a folder instead of the real scanner.
     #[arg(long, global = true)]
     fake_camera: Option<PathBuf>,
@@ -50,6 +51,12 @@ enum Command {
     /// The window, started by the background service; not for people to type.
     #[command(hide = true)]
     Window,
+    /// The background service, kept alive by the process a person starts; not for people to type.
+    #[command(hide = true)]
+    Service,
+    /// Unpair and delete what this computer keeps; run by the uninstaller.
+    #[command(hide = true)]
+    Wipe,
     /// Run in the background: heartbeat, command stream, scan uploads, self-update.
     Run,
     /// Pair this computer with the hotel using the code from the cabinet.
@@ -87,37 +94,82 @@ enum Command {
 }
 
 fn main() {
-    let windowed = std::env::args_os().len() <= 1
-        || std::env::args().nth(1).as_deref() == Some("window")
-        || std::env::args()
-            .skip(1)
+    desktop::exe();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let windowed = args.iter().any(|a| a == "window" || a == "service")
+        || args
+            .iter()
             .all(|a| a.starts_with("--fake-camera") || a.starts_with("--config"));
     if !windowed {
         desktop::attach_console();
     }
-    let cli = Cli::parse();
-    let desktop = matches!(cli.command, None | Some(Command::Window));
-    if desktop && let Err(e) = desktop::enter_home() {
+    let mut cli = Cli::parse();
+    let start_dir = std::env::current_dir().unwrap_or_default();
+    absolute_paths(&mut cli);
+    // A hotel paired before every command used the data folder keeps its token and queue where they are.
+    let legacy = matches!(cli.command, Some(Command::Run))
+        && Path::new("agent-state.json").exists()
+        && !desktop::home().join("agent-state.json").exists();
+    if !legacy && let Err(e) = desktop::enter_home() {
         eprintln!("error: cannot use {}: {e}", desktop::home().display());
     }
-    let log = if matches!(cli.command, Some(Command::Window)) {
-        "RoomsClient-window.log"
-    } else {
-        "RoomsClient.log"
+    let (log, remote) = match cli.command {
+        Some(Command::Window) => ("RoomsClient-window.log", false),
+        None => ("RoomsClient-supervisor.log", false),
+        _ => ("RoomsClient.log", true),
     };
     // The window has nothing to ship with; the service (and `run`) send their log to the server.
-    let _guard = init_logging(log, !matches!(cli.command, Some(Command::Window)));
-    if let Err(e) = run(cli) {
+    let _guard = init_logging(log, remote);
+    supervisor::log_panics();
+    let service = matches!(cli.command, Some(Command::Service));
+    if let Err(e) = run(cli, &start_dir) {
         tracing::error!("{e:#}");
         eprintln!("error: {e:#}");
+        if service && updater::failed_start() {
+            // The version just installed cannot start: the next tries lead back to the previous one.
+            std::process::exit(supervisor::CRASHED);
+        }
+        if service {
+            // No console and no window yet: without this the program would just not be there.
+            let l = texts::lang();
+            desktop::alert(&format!("{}\n\n{e:#}", texts::t(l, "fatal")));
+            std::process::exit(supervisor::FATAL);
+        }
         std::process::exit(1);
     }
 }
 
-fn init_logging(name: &str, remote: bool) -> tracing_appender::non_blocking::WorkerGuard {
+/// What was typed is meant from where it was typed, not from the data folder the program works in.
+fn absolute_paths(cli: &mut Cli) {
+    let fix = |p: &mut PathBuf| {
+        if let Ok(full) = std::path::absolute(&*p) {
+            *p = full;
+        }
+    };
+    cli.config.as_mut().map(fix);
+    cli.fake_camera.as_mut().map(fix);
+    match &mut cli.command {
+        Some(Command::Diagnose { out }) => fix(out),
+        Some(Command::Scan { out }) => {
+            out.as_mut().map(fix);
+        }
+        Some(Command::Record { dir, .. }) => fix(dir),
+        _ => {}
+    }
+}
+
+fn init_logging(name: &str, remote: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::prelude::*;
-    let file = tracing_appender::rolling::daily("logs", name);
-    let (writer, guard) = tracing_appender::non_blocking(file);
+    let _ = std::fs::create_dir_all("logs");
+    // Without a log file (no room, no rights) the program still works; stderr has the lines.
+    let file = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(name)
+        .max_log_files(14)
+        .build("logs")
+        .inspect_err(|e| eprintln!("error: no log file: {e}"))
+        .ok();
+    let (writer, guard) = file.map(tracing_appender::non_blocking).unzip();
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
@@ -129,53 +181,69 @@ fn init_logging(name: &str, remote: bool) -> tracing_appender::non_blocking::Wor
                 .with_writer(std::io::stderr)
                 .with_filter(filter()),
         )
-        .with(
+        .with(writer.map(|w| {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .with_writer(writer)
-                .with_filter(filter()),
-        )
+                .with_writer(w)
+                .with_filter(filter())
+        }))
         .with(remote.then(|| remote_log::Layer.with_filter(remote_log::filter())))
         .init();
     guard
 }
 
-fn run(cli: Cli) -> anyhow::Result<()> {
-    let cfg = Config::load(&cli.config)?;
+fn run(cli: Cli, start_dir: &Path) -> anyhow::Result<()> {
     let Some(command) = cli.command else {
-        if cli.fake_camera.is_none() {
-            capture::init();
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        for (name, path) in [
+            ("--config", &cli.config),
+            ("--fake-camera", &cli.fake_camera),
+        ] {
+            if let Some(p) = path {
+                args.extend([name.into(), p.into()]);
+            }
         }
-        return service::run(cfg, cli.fake_camera);
+        return supervisor::run(args);
+    };
+    let cfg = match &cli.config {
+        Some(path) if !path.exists() => anyhow::bail!("no config at {}", path.display()),
+        Some(path) => Config::load(path)?,
+        None => Config::load(Path::new("RoomsClient.toml"))?,
     };
     let uses_camera = !matches!(
         command,
-        Command::Update | Command::Pair { .. } | Command::Window
+        Command::Update | Command::Pair { .. } | Command::Window | Command::Wipe
     );
     if uses_camera && cli.fake_camera.is_none() {
         capture::init();
     }
     match command {
         Command::Window => window::run(),
-        Command::Run => run_agent(cfg, cli.fake_camera),
+        Command::Service => service::run(cfg.keep(), cli.fake_camera),
+        Command::Wipe => service::wipe(&cfg),
+        Command::Run => run_agent(cfg.keep(), cli.fake_camera),
         Command::Pair { code } => pair(&cfg, &code),
         Command::Update => {
             match updater::install_latest()? {
-                Some(v) => println!("updated to {v}"),
+                Some(v) => {
+                    println!("updated to {v}");
+                    // A service at work still runs the old file.
+                    let _ = ipc::call(ipc::Request::Reload);
+                }
                 None => println!("already up to date ({})", env!("CARGO_PKG_VERSION")),
             }
             Ok(())
         }
         Command::Devices => devices(),
         Command::Diagnose { out } => diagnose(&cfg, cli.fake_camera.as_deref(), &out),
-        Command::Scan { out } => scan(&cfg, cli.fake_camera.as_deref(), out),
+        Command::Scan { out } => scan(&cfg, cli.fake_camera.as_deref(), out, start_dir),
         Command::Record {
             dir,
             seconds,
             fps,
             resolution,
         } => {
-            let mut cam_cfg = cfg.camera.clone();
+            let mut cam_cfg = cfg.camera;
             cam_cfg.resolution = resolution;
             record(&cam_cfg, cli.fake_camera.as_deref(), &dir, seconds, fps)
         }
@@ -292,7 +360,12 @@ fn diagnose(cfg: &Config, fake: Option<&Path>, out: &Path) -> anyhow::Result<()>
     Ok(())
 }
 
-fn scan(cfg: &Config, fake: Option<&Path>, out: Option<PathBuf>) -> anyhow::Result<()> {
+fn scan(
+    cfg: &Config,
+    fake: Option<&Path>,
+    out: Option<PathBuf>,
+    start_dir: &Path,
+) -> anyhow::Result<()> {
     let mut src = open_source(&cfg.camera, fake)?;
     let started = Instant::now();
     let img = imaging::capture_still(src.as_mut(), &cfg.camera)?;
@@ -302,9 +375,10 @@ fn scan(cfg: &Config, fake: Option<&Path>, out: Option<PathBuf>) -> anyhow::Resu
             chrono::Utc::now().format("%Y%m%d-%H%M%S"),
             cfg.output.format.extension()
         );
-        cfg.output.local_dir.join(name)
+        start_dir.join(&cfg.output.local_dir).join(name)
     });
     imaging::save(&img, &path, &cfg.output)?;
+    src.done();
     let s = imaging::stats(&img);
     tracing::info!(
         path = %path.display(),
@@ -369,21 +443,32 @@ fn pair(cfg: &Config, code: &str) -> anyhow::Result<()> {
         state.property_id,
         cfg.server.state_file.display()
     );
+    // A service already running has read the old identity, or shows a QR.
+    if ipc::call(ipc::Request::Reload).is_ok() {
+        println!("the running RoomsClient has switched to it");
+    } else {
+        println!("now start RoomsClient");
+    }
     Ok(())
 }
 
-fn run_agent(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
+fn run_agent(cfg: &'static Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "RoomsClient started");
-    let Some(state) = api::AgentState::load(&cfg.server.state_file)? else {
+    // Two copies would fight over the camera and the queue.
+    let Some(_listener) = desktop::single_instance()? else {
+        anyhow::bail!("RoomsClient is already running on this computer");
+    };
+    updater::startup();
+    let Some(state) = api::AgentState::load(&cfg.server.state_file)?.filter(|s| s.confirmed) else {
         anyhow::bail!(
             "not paired yet: run `RoomsClient pair <code>` with the code from the cabinet ({} missing)",
             cfg.server.state_file.display()
         );
     };
     tracing::info!(agent_id = state.agent_id, server = %cfg.server.url, "agent identity loaded");
-    devices::start(devices_file(&cfg), fake_camera.is_some());
+    devices::start(devices_file(cfg), fake_camera.is_some());
     let api = api::Api::new(&cfg.server.url, &state.token);
-    agent::run(cfg, api, fake_camera)
+    agent::run(cfg, api, state.property_id, fake_camera)
 }
 
 /// Paired devices live next to the agent's identity.

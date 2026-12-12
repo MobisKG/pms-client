@@ -68,6 +68,8 @@ struct State {
     /// The scanner gave a frame and nothing went wrong since.
     scanner_ready: bool,
     version: u64,
+    /// Grows when something was plugged, unplugged, or another program took or freed the scanner.
+    hardware: u64,
 }
 
 const ERROR_HOLDS: Duration = Duration::from_secs(5 * 60);
@@ -101,15 +103,15 @@ pub fn start(file: PathBuf, fake_camera: bool) {
             pair(d.model.id, &d.key);
         }
     }
-    std::thread::Builder::new()
-        .name("devices".into())
-        .spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_secs(3));
-                refresh();
-            }
-        })
-        .ok();
+    let started = crate::supervisor::worker("devices", || {
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            refresh();
+        }
+    });
+    if let Err(e) = started {
+        tracing::error!("cannot watch the devices: {e}");
+    }
 }
 
 fn refresh() {
@@ -158,6 +160,9 @@ fn refresh() {
         if s.holder.is_some() || !scanner_here || before != after {
             s.scanner_ready = false;
         }
+        if before != after || taken {
+            s.hardware += 1;
+        }
         before != after || cleared || taken
     });
     if changed {
@@ -184,6 +189,10 @@ pub fn version() -> u64 {
     with(|s| s.version)
 }
 
+pub fn hardware() -> u64 {
+    with(|s| s.hardware)
+}
+
 /// USB devices that match the catalog, with whether the OS has a driver bound to them.
 /// With how many cameras the computer has, when known.
 fn discover() -> (Vec<Seen>, Option<usize>) {
@@ -191,14 +200,17 @@ fn discover() -> (Vec<Seen>, Option<usize>) {
     let Ok(list) = nusb::list_devices().wait() else {
         return (Vec::new(), None);
     };
+    let list: Vec<nusb::DeviceInfo> = list.collect();
+    let plugged: Vec<String> = list.iter().map(|d| format!("{:?}", d.id())).collect();
     let matched: Vec<(nusb::DeviceInfo, &'static Model)> = list
+        .into_iter()
         .filter_map(|info| catalog::by_usb(info.vendor_id(), info.product_id()).map(|m| (info, m)))
         .collect();
     // Listing cameras is not free on Windows: only when one of ours is plugged in.
     let cameras = if matched.is_empty() {
         None
     } else {
-        camera_names()
+        camera_names(plugged, &matched)
     };
     let count = cameras.as_ref().map(Vec::len);
     let seen = matched
@@ -238,13 +250,54 @@ fn driver_ok(model: &Model, info: &nusb::DeviceInfo, cameras: &Option<Vec<String
     true
 }
 
-/// Camera descriptions, lowercased, as the capture backend lists them (they carry VID/PID).
-fn camera_names() -> Option<Vec<String>> {
-    crate::capture::list_devices().ok().map(|list| {
+/// The cameras found last, for which USB devices, and when.
+struct Cameras {
+    plugged: Vec<String>,
+    names: Option<Vec<String>>,
+    since: std::time::Instant,
+    asked: std::time::Instant,
+}
+
+static CAMERAS: Mutex<Option<Cameras>> = Mutex::new(None);
+
+/// Camera descriptions, lowercased, as the capture backend lists them (they carry VID/PID). Every listing leaks a
+/// little in the camera library, so it is asked again only when the USB devices change. A camera may show up
+/// moments after its USB device, or once a driver is installed: hence the retries.
+fn camera_names(
+    plugged: Vec<String>,
+    ours: &[(nusb::DeviceInfo, &'static Model)],
+) -> Option<Vec<String>> {
+    const SETTLING: Duration = Duration::from_secs(30);
+    const CONTROL: Duration = Duration::from_secs(5 * 60);
+    /// While one of our devices has no camera: someone may be installing its driver.
+    const MISSING: Duration = Duration::from_secs(15);
+    let mut cache = CAMERAS.lock().unwrap_or_else(|e| e.into_inner());
+    let same = cache.as_ref().filter(|c| c.plugged == plugged);
+    if let Some(c) = same
+        && c.since.elapsed() >= SETTLING
+        && c.asked.elapsed()
+            < if c.names.is_some() && ours.iter().all(|(i, m)| driver_ok(m, i, &c.names)) {
+                CONTROL
+            } else {
+                MISSING
+            }
+    {
+        return c.names.clone();
+    }
+    let now = std::time::Instant::now();
+    let since = same.map_or(now, |c| c.since);
+    let names: Option<Vec<String>> = crate::capture::list_devices().ok().map(|list| {
         list.iter()
             .map(|c| format!("{} {} {}", c.human_name(), c.description(), c.misc()).to_lowercase())
             .collect()
-    })
+    });
+    *cache = Some(Cameras {
+        plugged,
+        names: names.clone(),
+        since,
+        asked: now,
+    });
+    names
 }
 
 /// Every device the window should list: paired ones (seen or not) and unpaired ones plugged in.
@@ -261,9 +314,10 @@ pub fn list() -> Vec<DeviceView> {
                     .find(|d| d.model.id == r.model && d.key == r.key);
                 let busy_with = s
                     .holder
-                    .clone()
+                    .as_ref()
                     .filter(|_| r.model != catalog::FAKE_SCANNER.id)
-                    .filter(|_| model.kind == catalog::kind::DOCUMENT_SCANNER && seen.is_some());
+                    .filter(|_| model.kind == catalog::kind::DOCUMENT_SCANNER && seen.is_some())
+                    .cloned();
                 let error = busy_with
                     .as_ref()
                     .map(|p| format!("busy: held by {p}"))
@@ -321,7 +375,22 @@ pub fn list() -> Vec<DeviceView> {
 
 /// The camera thread tells how the scanner's last check or scan went.
 pub fn set_scanner_ready(ready: bool) {
-    let changed = with(|s| std::mem::replace(&mut s.scanner_ready, ready) != ready);
+    let changed = with(|s| {
+        // It works now, whatever the last check or scan said.
+        let errors = s.errors.len();
+        if ready {
+            let remembered = &s.remembered;
+            s.errors.retain(|uid, _| {
+                !remembered.iter().any(|r| {
+                    &r.uid == uid
+                        && catalog::by_id(&r.model)
+                            .is_some_and(|m| m.kind == catalog::kind::DOCUMENT_SCANNER)
+                })
+            });
+        }
+        let cleared = errors != s.errors.len();
+        std::mem::replace(&mut s.scanner_ready, ready) != ready || cleared
+    });
     if changed {
         tracing::info!(ready, "scanner readiness");
         bump();
@@ -404,11 +473,10 @@ fn save(list: &[Remembered]) {
 pub fn set_error(uid: &str, error: Option<String>) {
     let changed = with(|s| match error {
         Some(e) => {
+            let new = s.errors.get(uid).is_none_or(|(old, _)| *old != e);
             s.errors
-                .insert(uid.to_string(), (e.clone(), std::time::Instant::now()))
-                .map(|(old, _)| old)
-                .as_deref()
-                != Some(e.as_str())
+                .insert(uid.to_string(), (e, std::time::Instant::now()));
+            new
         }
         None => s.errors.remove(uid).is_some(),
     });
@@ -422,7 +490,17 @@ pub fn ready(kind: &str, uid: Option<&str>) -> Result<DeviceView, &'static str> 
     let mut of_kind = report().into_iter().filter(|d| d.kind == kind);
     let device = match uid {
         Some(uid) => of_kind.find(|d| d.uid == uid),
-        None => of_kind.next(),
+        // The one that can work now, if there are several.
+        None => of_kind.min_by_key(|d| {
+            [
+                Status::Connected,
+                Status::Error,
+                Status::NeedsDriver,
+                Status::Disconnected,
+            ]
+            .iter()
+            .position(|s| *s == d.status)
+        }),
     }
     .ok_or("device_not_paired")?;
     match device.status {

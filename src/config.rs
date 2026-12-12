@@ -139,7 +139,18 @@ impl Default for OutputConfig {
     }
 }
 
+static CURRENT: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+
 impl Config {
+    /// Makes this the configuration of the whole process: its threads share one copy.
+    pub fn keep(self) -> &'static Self {
+        CURRENT.get_or_init(|| self)
+    }
+
+    pub fn current() -> Option<&'static Self> {
+        CURRENT.get()
+    }
+
     /// Missing file means defaults, so the agent runs out of the box.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
@@ -173,8 +184,13 @@ impl Config {
 
 /// HTTPS only; plain HTTP is allowed just for a backend on this machine (development).
 pub fn check_server_url(url: &str) -> anyhow::Result<()> {
-    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
-    if url.starts_with("https://") || local.iter().any(|p| url.starts_with(p)) {
+    // By its parts: "http://localhost.example.com" and "http://localhost@host" only look local.
+    let local = url.parse::<reqwest::Url>().is_ok_and(|u| {
+        u.scheme() == "http"
+            && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && u.username().is_empty()
+    });
+    if url.starts_with("https://") || local {
         Ok(())
     } else {
         anyhow::bail!("server.url must use https:// (got {url:?})")
@@ -208,6 +224,8 @@ mod tests {
         assert!(check_server_url("https://api.rooms.kg").is_ok());
         assert!(check_server_url("http://localhost:8000").is_ok());
         assert!(check_server_url("http://api.rooms.kg").is_err());
+        assert!(check_server_url("http://localhost.example.com").is_err());
+        assert!(check_server_url("http://localhost:1@example.com").is_err());
     }
 
     #[test]

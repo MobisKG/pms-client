@@ -6,15 +6,15 @@ use crate::capture::{CaptureError, FrameSource};
 use crate::config::{CameraConfig, ImageFormat, OutputConfig};
 
 /// Lamp on, warm-up frames dropped, N frames averaged to cut sensor noise, lamp off.
+/// The caller sounds `done` once the image is safely kept.
 pub fn capture_still(
     src: &mut dyn FrameSource,
     cfg: &CameraConfig,
 ) -> Result<RgbImage, CaptureError> {
-    src.lamp(true);
-    let r = frames_averaged(src, cfg);
-    src.lamp(false);
-    if r.is_ok() {
-        src.done();
+    // A page read in the dark is no scan: without the lamp it fails here.
+    let r = src.lamp(true).and_then(|()| frames_averaged(src, cfg));
+    if let Err(e) = src.lamp(false) {
+        tracing::warn!("the scanner lamp may have stayed on: {e}");
     }
     r
 }
@@ -35,8 +35,8 @@ fn frames_averaged(
             "warm-up frame"
         );
     }
-    let mut frames = Vec::with_capacity(cfg.average_frames as usize);
-    for i in 0..cfg.average_frames.max(1) {
+    let mut sum = Average::default();
+    for i in 0..cfg.average_frames.clamp(1, Average::MAX) {
         let t = std::time::Instant::now();
         let f = src
             .frame()
@@ -48,28 +48,53 @@ fn frames_averaged(
             h = f.height(),
             "frame"
         );
-        frames.push(f);
+        sum.add(&f);
     }
     tracing::debug!(ms = started.elapsed().as_millis() as u64, "capture done");
-    Ok(average(&frames).unwrap_or_else(|| frames.swap_remove(0)))
+    sum.finish()
+        .ok_or_else(|| CaptureError::Fake("no frames to average".into()))
 }
 
-/// None when frames are empty or differ in size.
-pub fn average(frames: &[RgbImage]) -> Option<RgbImage> {
-    let first = frames.first()?;
-    let (w, h) = first.dimensions();
-    if frames.iter().any(|f| f.dimensions() != (w, h)) {
-        return None;
-    }
-    let mut sum = vec![0u32; (w * h * 3) as usize];
-    for f in frames {
-        for (s, p) in sum.iter_mut().zip(f.as_raw()) {
-            *s += u32::from(*p);
+/// Adds frames up as they come: a full-size frame is some 10 MB, so they are not kept side by side.
+#[derive(Default)]
+pub struct Average {
+    size: (u32, u32),
+    sum: Vec<u16>,
+    frames: u32,
+}
+
+impl Average {
+    /// More full-white frames would not fit the sum.
+    pub const MAX: u32 = 256;
+
+    /// A frame of another size than the first is left out.
+    pub fn add(&mut self, f: &RgbImage) {
+        if self.frames == 0 {
+            self.size = f.dimensions();
+            self.sum = f.as_raw().iter().map(|p| u16::from(*p)).collect();
+        } else if f.dimensions() == self.size && self.frames < Self::MAX {
+            for (s, p) in self.sum.iter_mut().zip(f.as_raw()) {
+                *s += u16::from(*p);
+            }
+        } else {
+            return;
         }
+        self.frames += 1;
     }
-    let n = frames.len() as u32;
-    let data = sum.into_iter().map(|s| ((s + n / 2) / n) as u8).collect();
-    RgbImage::from_raw(w, h, data)
+
+    /// None without any frame.
+    pub fn finish(self) -> Option<RgbImage> {
+        let n = self.frames;
+        if n == 0 {
+            return None;
+        }
+        let mean = |s: &u16| ((u32::from(*s) + n / 2) / n) as u8;
+        RgbImage::from_raw(
+            self.size.0,
+            self.size.1,
+            self.sum.iter().map(mean).collect(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -145,15 +170,61 @@ mod tests {
     fn average_rounds_per_channel() {
         let a = RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 255]));
         let b = RgbImage::from_pixel(2, 2, image::Rgb([11, 30, 255]));
-        let avg = average(&[a, b]).map(|i| i.get_pixel(0, 0).0);
-        assert_eq!(avg, Some([11, 25, 255]));
+        assert_eq!(averaged(&[a, b]), Some([11, 25, 255]));
+    }
+
+    fn averaged(frames: &[RgbImage]) -> Option<[u8; 3]> {
+        let mut sum = Average::default();
+        for f in frames {
+            sum.add(f);
+        }
+        sum.finish().map(|i| i.get_pixel(0, 0).0)
     }
 
     #[test]
-    fn average_rejects_mixed_sizes() {
-        let a = RgbImage::new(2, 2);
-        let b = RgbImage::new(3, 2);
-        assert!(average(&[a, b]).is_none());
+    fn average_leaves_out_another_size() {
+        let a = RgbImage::from_pixel(2, 2, image::Rgb([10, 10, 10]));
+        let b = RgbImage::from_pixel(3, 2, image::Rgb([90, 90, 90]));
+        assert_eq!(averaged(&[a, b]), Some([10, 10, 10]));
+        assert_eq!(averaged(&[]), None);
+    }
+
+    #[test]
+    fn the_most_frames_fit_the_sum() {
+        let mut sum = Average::default();
+        let white = RgbImage::from_pixel(1, 1, image::Rgb([255, 255, 255]));
+        for _ in 0..Average::MAX + 5 {
+            sum.add(&white);
+        }
+        assert_eq!(
+            sum.finish().map(|i| i.get_pixel(0, 0).0),
+            Some([255, 255, 255])
+        );
+    }
+
+    #[test]
+    fn without_the_lamp_there_is_no_scan() {
+        struct Dark;
+        impl FrameSource for Dark {
+            fn frame(&mut self) -> Result<RgbImage, CaptureError> {
+                Ok(RgbImage::new(2, 2))
+            }
+            fn describe(&self) -> String {
+                "dark".into()
+            }
+            fn lamp(&mut self, on: bool) -> Result<(), CaptureError> {
+                if on {
+                    Err(CaptureError::Lamp("no answer".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let cfg = CameraConfig::default();
+        assert!(matches!(
+            capture_still(&mut Dark, &cfg),
+            Err(CaptureError::Lamp(_))
+        ));
     }
 
     #[test]

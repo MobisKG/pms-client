@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use crate::api::{Api, ApiError, Command, ScanUpload};
-use crate::capture::{DeviceSource, FakeSource, FrameSource};
+use crate::capture::{CaptureError, DeviceSource, FakeSource, FrameSource};
 use crate::config::Config;
 use crate::imaging;
+use crate::link::{self, LastScan, ScanState};
 use crate::queue::{Pending, Queue};
+use crate::supervisor::{self, worker as spawn};
 use crate::updater;
 
 /// The trigger of a request that only proves the scanner works: nothing is scanned or sent.
@@ -24,6 +26,47 @@ struct ScanRequest {
     reply: Sender<Result<String, String>>,
 }
 
+/// Longer than any real scan: the camera library waits for a frame without a limit of its own.
+const HUNG: Duration = Duration::from_secs(60);
+
+/// What the camera thread is at, and whether it may start anything new.
+struct CameraWork {
+    since: Option<Instant>,
+    stopping: bool,
+}
+
+static CAMERA: Mutex<CameraWork> = Mutex::new(CameraWork {
+    since: None,
+    stopping: false,
+});
+
+fn camera() -> std::sync::MutexGuard<'static, CameraWork> {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Before the process ends: lets a scan under way finish, so no page is lost and the lamp goes off.
+pub fn stop_camera() {
+    camera().stopping = true;
+    let until = Instant::now() + HUNG;
+    while camera().since.is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The process did not end after all.
+pub fn resume_camera() {
+    camera().stopping = false;
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ScanError {
+    #[error(transparent)]
+    Camera(#[from] CaptureError),
+    /// The page was read but could not be kept; nothing is wrong with the camera.
+    #[error("cannot save the scan: {0:#}")]
+    Store(anyhow::Error),
+}
+
 #[derive(Default)]
 struct Health {
     camera: String,
@@ -32,9 +75,10 @@ struct Health {
 
 /// The running agent: one thread per job, joined by channels so the camera has a single owner.
 pub struct Agent {
-    cfg: Config,
+    cfg: &'static Config,
     api: Api,
     queue: Arc<Queue>,
+    property_id: u64,
     started: Instant,
     health: Arc<Mutex<Health>>,
     scans: Sender<ScanRequest>,
@@ -42,16 +86,27 @@ pub struct Agent {
     upload_wake: Sender<()>,
 }
 
-pub fn run(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
-    start(cfg, api, fake_camera)?;
+pub fn run(
+    cfg: &'static Config,
+    api: Api,
+    property_id: u64,
+    fake_camera: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    start(cfg, api, property_id, fake_camera)?;
     loop {
         std::thread::park();
     }
 }
 
 /// Starts every agent thread and returns; they live as long as the process.
-pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
+pub fn start(
+    cfg: &'static Config,
+    api: Api,
+    property_id: u64,
+    fake_camera: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let queue = Arc::new(Queue::open(&cfg.server.queue_dir, cfg.server.max_queue)?);
+    queue.settle(Some(property_id));
     let health = Arc::new(Mutex::new(Health {
         camera: "not opened".into(),
         ..Health::default()
@@ -63,9 +118,10 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
     let (wake_tx, wake_rx) = mpsc::channel();
 
     let agent = Arc::new(Agent {
-        cfg: cfg.clone(),
+        cfg,
         api,
         queue,
+        property_id,
         started: Instant::now(),
         health,
         scans: scan_tx,
@@ -76,6 +132,10 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
     spawn("camera", {
         let agent = agent.clone();
         move || agent.camera_loop(scan_rx, fake_camera)
+    })?;
+    spawn("camera-watch", {
+        let agent = agent.clone();
+        move || agent.watch_camera()
     })?;
     spawn("uploader", {
         let agent = agent.clone();
@@ -109,22 +169,59 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         move || agent.devices_loop()
     })?;
     spawn("log-shipper", {
-        let api = agent.api.clone();
-        move || crate::remote_log::ship(api)
+        let agent = agent.clone();
+        move || crate::remote_log::ship(&agent.api)
     })?;
     spawn("heartbeat", move || agent.heartbeat_loop())?;
     Ok(())
 }
 
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
-    std::thread::Builder::new().name(name.into()).spawn(f)?;
-    Ok(())
+/// Sends one queued scan. Ok: the server has it or never will take it, the queue may forget it.
+pub fn send_queued(api: &Api, queue: &Queue, item: &Pending) -> Result<(), ApiError> {
+    let bytes = match std::fs::read(queue.image_path(item)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(scan_id = %item.scan_id, "queued image is missing, dropping");
+            link::scan_state(&item.scan_id, ScanState::Failed);
+            return Ok(());
+        }
+        // Locked by an antivirus or a disk in trouble: the scan may still be there later.
+        Err(e) => {
+            return Err(ApiError::Temporary(format!("cannot read the image: {e}")));
+        }
+    };
+    let taken_at = item.taken_at.to_rfc3339();
+    let file_name = format!("{}.{}", item.scan_id, item.extension);
+    let upload = ScanUpload {
+        scan_id: &item.scan_id,
+        taken_at: &taken_at,
+        trigger: &item.trigger,
+        command_id: item.command_id,
+        file_name: &file_name,
+        bytes,
+        mime: item.mime(),
+    };
+    match api.upload_scan(upload) {
+        Ok(()) => {
+            tracing::info!(scan_id = %item.scan_id, "scan uploaded");
+            link::scan_state(&item.scan_id, ScanState::Sent);
+            Ok(())
+        }
+        // About this very file: the same bytes will never pass. Any other 4xx may be a proxy or a server
+        // between releases, and a passport is not thrown away for that.
+        Err(ApiError::Rejected { status, body }) if matches!(status, 413 | 415 | 422) => {
+            tracing::error!(scan_id = %item.scan_id, status, %body, "scan rejected by server, dropping");
+            link::scan_state(&item.scan_id, ScanState::Rejected);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl Agent {
     fn set_camera(&self, state: impl Into<String>) {
         let state = state.into();
-        crate::link::update(|l| l.camera = state.clone());
+        link::update(|l| l.camera = state.clone());
         if let Ok(mut h) = self.health.lock() {
             h.camera = state;
         }
@@ -136,7 +233,7 @@ impl Agent {
             Err(_) => ("unknown".into(), None),
         };
         let queued = self.queue.len();
-        crate::link::update(|l| l.queue = queued);
+        link::update(|l| l.queue = queued);
         serde_json::json!({
             "camera": camera,
             "queue": self.queue.len(),
@@ -150,52 +247,99 @@ impl Agent {
     fn camera_loop(&self, requests: Receiver<ScanRequest>, fake: Option<PathBuf>) {
         let mut source: Option<Box<dyn FrameSource>> = None;
         for req in requests {
-            if source.is_none() {
-                let opened: Result<Box<dyn FrameSource>, String> = match &fake {
+            loop {
+                let mut work = camera();
+                if !work.stopping {
+                    work.since = Some(Instant::now());
+                    break;
+                }
+                drop(work);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let outcome = self.serve_camera(&mut source, &req, fake.as_deref());
+            camera().since = None;
+            if let Err(e) = &outcome
+                && req.trigger != CHECK
+            {
+                link::update(|l| {
+                    l.last_scan = Some(LastScan {
+                        at: link::now(),
+                        scan_id: String::new(),
+                        state: ScanState::Failed,
+                        error: Some(e.clone()),
+                    })
+                });
+            }
+            let _ = req.reply.send(outcome);
+        }
+    }
+
+    /// A frame that never comes holds the camera thread for good; only a new process gets the scanner back.
+    fn watch_camera(&self) {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let since = camera().since;
+            if since.is_some_and(|at| at.elapsed() > HUNG) {
+                supervisor::fail("the scanner's camera hangs");
+            }
+        }
+    }
+
+    fn serve_camera(
+        &self,
+        source: &mut Option<Box<dyn FrameSource>>,
+        req: &ScanRequest,
+        fake: Option<&std::path::Path>,
+    ) -> Result<String, String> {
+        let scan = req.trigger != CHECK;
+        if scan && self.queue.is_full() {
+            // Before the lamp: the person must not think the page was taken.
+            return Err("cannot save the scan: upload queue is full".into());
+        }
+        let src = match source {
+            Some(s) => s,
+            None => {
+                let opened: Result<Box<dyn FrameSource>, CaptureError> = match fake {
                     Some(dir) => FakeSource::open(dir).map(|s| Box::new(s) as Box<dyn FrameSource>),
                     None => DeviceSource::open(&self.cfg.camera)
                         .map(|s| Box::new(s) as Box<dyn FrameSource>),
-                }
-                .map_err(|e| e.to_string());
+                };
                 match opened {
                     Ok(s) => {
                         self.set_camera("ok");
-                        source = Some(s);
+                        source.insert(s)
                     }
                     Err(e) => {
                         tracing::warn!("camera did not open: {e}");
                         self.set_camera(format!("error: {e}"));
                         crate::devices::set_scanner_ready(false);
-                        let _ = req.reply.send(Err(e));
-                        continue;
+                        return Err(e.to_string());
                     }
                 }
             }
-            let Some(src) = source.as_mut() else { continue };
-            let outcome = if req.trigger == CHECK {
-                src.check()
-                    .map(|()| String::new())
-                    .map_err(anyhow::Error::msg)
-            } else {
-                self.scan_into_queue(src.as_mut(), req.trigger, req.command_id)
-            };
-            crate::devices::set_scanner_ready(outcome.is_ok());
-            match outcome {
-                Ok(id) => {
-                    self.set_camera("ok");
-                    if !src.may_stay_open() {
-                        source = None;
-                    }
-                    let _ = req.reply.send(Ok(id));
-                }
-                Err(e) => {
-                    tracing::warn!("scan failed: {e:#}");
-                    self.set_camera(format!("error: {e}"));
-                    source = None;
-                    let _ = req.reply.send(Err(e.to_string()));
-                }
-            }
+        };
+        let outcome = if scan {
+            self.scan_into_queue(src.as_mut(), req.trigger, req.command_id)
+        } else {
+            src.check()
+                .map(|()| String::new())
+                .map_err(ScanError::Camera)
+        };
+        let camera_works = !matches!(outcome, Err(ScanError::Camera(_)));
+        let may_stay = src.may_stay_open();
+        crate::devices::set_scanner_ready(camera_works);
+        if !camera_works || !may_stay {
+            *source = None;
         }
+        match &outcome {
+            Err(e) if !camera_works => {
+                tracing::warn!("scan failed: {e}");
+                self.set_camera(format!("error: {e}"));
+            }
+            Err(e) => tracing::error!("{e}"),
+            Ok(_) => self.set_camera("ok"),
+        }
+        outcome.map_err(|e| e.to_string())
     }
 
     /// Proves the scanner works after a start, a replug, a failure or another program letting it go:
@@ -203,6 +347,8 @@ impl Agent {
     fn readiness_loop(&self) {
         const POLL: Duration = Duration::from_secs(2);
         const RETRY: Duration = Duration::from_secs(10);
+        const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+        let mut pause = RETRY;
         loop {
             std::thread::sleep(POLL);
             let Some(device) = crate::devices::scanner_to_check() else {
@@ -222,9 +368,20 @@ impl Agent {
                 .unwrap_or_else(|_| Err("the scanner does not answer".into()));
             let failed = outcome.is_err();
             crate::devices::set_error(&device.uid, outcome.err());
-            if failed {
-                std::thread::sleep(RETRY);
+            if !failed {
+                pause = RETRY;
+                continue;
             }
+            // Every failed attempt costs an open camera on Windows: slow down until something changes.
+            let (since, plugged) = (Instant::now(), crate::devices::hardware());
+            while since.elapsed() < pause && crate::devices::hardware() == plugged {
+                std::thread::sleep(POLL);
+            }
+            pause = if crate::devices::hardware() == plugged {
+                (pause * 2).min(RETRY_MAX)
+            } else {
+                RETRY
+            };
         }
     }
 
@@ -232,12 +389,19 @@ impl Agent {
     fn lid_loop(&self) {
         const POLL: Duration = Duration::from_millis(200);
         const RETRY: Duration = Duration::from_secs(10);
+        const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+        let mut pause = RETRY;
         /// Polls the glass must stay covered before the lamp comes on: about Plustek's own half second
         /// (Camera.ini, FirstDelay). The lid gets closed while the lamp warms up.
         const SETTLED: u32 = 3;
         /// Polls the glass must be seen uncovered before the next covering counts as a new page.
         const ARMED: u32 = 3;
         loop {
+            // Looking for the sensor lists the cameras, which costs memory each time.
+            if !crate::devices::scanner_paired() {
+                std::thread::sleep(RETRY);
+                continue;
+            }
             let lid = crate::capture::find_device(&self.cfg.camera)
                 .ok()
                 .filter(crate::capture::is_plustek)
@@ -247,9 +411,19 @@ impl Agent {
                         .ok()
                 });
             let Some(lid) = lid else {
-                std::thread::sleep(RETRY);
+                // Every search lists the cameras: slow down until something changes.
+                let (since, plugged) = (Instant::now(), crate::devices::hardware());
+                while since.elapsed() < pause && crate::devices::hardware() == plugged {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                pause = if crate::devices::hardware() == plugged {
+                    (pause * 2).min(RETRY_MAX)
+                } else {
+                    RETRY
+                };
                 continue;
             };
+            pause = RETRY;
             tracing::info!("watching the scanner lid");
             // A lid found closed at start is not a closing: wait to see it open first.
             let (mut armed, mut closed_for, mut open_for, mut last) = (false, 0u32, 0u32, None);
@@ -260,6 +434,8 @@ impl Agent {
                 if crate::plustek::lamp_blinds_sensor()
                     || crate::devices::scanner_held()
                     || !crate::devices::scanner_paired()
+                    // Removed from the hotel: there is nobody to scan passports for.
+                    || link::revoked()
                 {
                     (armed, closed_for, open_for, last) = (false, 0, 0, None);
                     std::thread::sleep(POLL);
@@ -310,22 +486,37 @@ impl Agent {
         src: &mut dyn FrameSource,
         trigger: &str,
         command_id: Option<u64>,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, ScanError> {
         let img = imaging::capture_still(src, &self.cfg.camera)?;
-        let bytes = imaging::encode(&img, &self.cfg.output)?;
+        let bytes = imaging::encode(&img, &self.cfg.output).map_err(ScanError::Store)?;
         let pending = Pending {
             scan_id: uuid::Uuid::new_v4().to_string(),
-            taken_at: Utc::now(),
+            taken_at: link::now(),
             trigger: trigger.into(),
             command_id,
+            property_id: Some(self.property_id),
             extension: self.cfg.output.format.extension().into(),
             attempts: 0,
             next_at: Utc::now(),
         };
-        self.queue.push(&pending, &bytes)?;
+        self.queue
+            .push(&pending, &bytes)
+            .map_err(ScanError::Store)?;
+        // Only now is the page really taken.
+        src.done();
         if let Ok(mut h) = self.health.lock() {
             h.last_scan_at = Some(pending.taken_at.to_rfc3339());
         }
+        let queued = self.queue.len();
+        link::update(|l| {
+            l.queue = queued;
+            l.last_scan = Some(LastScan {
+                at: pending.taken_at,
+                scan_id: pending.scan_id.clone(),
+                state: ScanState::Waiting,
+                error: None,
+            });
+        });
         tracing::info!(scan_id = %pending.scan_id, trigger, "scan queued");
         let _ = self.upload_wake.send(());
         Ok(pending.scan_id)
@@ -333,42 +524,55 @@ impl Agent {
 
     fn upload_loop(&self, wake: Receiver<()>) {
         loop {
-            for item in self.queue.due(Utc::now()) {
-                let Ok(bytes) = std::fs::read(self.queue.image_path(&item)) else {
-                    tracing::warn!(scan_id = %item.scan_id, "queued image is missing, dropping");
-                    self.queue.remove(&item);
-                    continue;
-                };
-                let taken_at = item.taken_at.to_rfc3339();
-                let file_name = format!("{}.{}", item.scan_id, item.extension);
-                let upload = ScanUpload {
-                    scan_id: &item.scan_id,
-                    taken_at: &taken_at,
-                    trigger: &item.trigger,
-                    command_id: item.command_id,
-                    file_name: &file_name,
-                    bytes,
-                    mime: item.mime(),
-                };
-                match self.api.upload_scan(upload) {
+            // Looked up anew after each one, so a scan just taken does not wait for the whole backlog.
+            while let Some(item) = self.queue.due(Utc::now()).into_iter().next() {
+                match send_queued(&self.api, &self.queue, &item) {
+                    // A file that will not go is tried again later, not over and over.
                     Ok(()) => {
-                        tracing::info!(scan_id = %item.scan_id, "scan uploaded");
-                        self.queue.remove(&item);
+                        if !self.queue.remove(&item)
+                            && self.queue.postpone(item, Utc::now()).is_err()
+                        {
+                            break;
+                        }
                     }
-                    Err(ApiError::Rejected { status, body }) => {
-                        // A 4xx will not pass on retry; keeping it would block nothing but fill the disk.
-                        tracing::error!(scan_id = %item.scan_id, status, %body, "scan rejected by server, dropping");
-                        self.queue.remove(&item);
+                    Err(ApiError::Busy(wait)) => {
+                        tracing::warn!(wait_s = wait.as_secs(), "server is busy, uploads wait");
+                        std::thread::sleep(wait);
+                    }
+                    Err(e) if Queue::is_stale(&item, link::now()) => {
+                        tracing::error!(scan_id = %item.scan_id, attempts = item.attempts, "scan could not be sent for days, deleting: {e}");
+                        link::scan_state(&item.scan_id, ScanState::Failed);
+                        if !self.queue.remove(&item) {
+                            break;
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(scan_id = %item.scan_id, attempts = item.attempts, "upload failed: {e}");
-                        if let Err(e) = self.queue.postpone(&item, Utc::now()) {
+                        if let Err(e) = self.queue.postpone(item, Utc::now()) {
                             tracing::error!("cannot postpone queued scan: {e}");
+                            break;
                         }
                     }
                 }
+                let queued = self.queue.len();
+                link::update(|l| l.queue = queued);
             }
-            let _ = wake.recv_timeout(Duration::from_secs(30));
+            let pause = self
+                .queue
+                .next_due()
+                .and_then(|at| (at - Utc::now()).to_std().ok())
+                .map_or(Duration::from_secs(30), |d| {
+                    d.clamp(Duration::from_secs(1), Duration::from_secs(30))
+                });
+            let _ = wake.recv_timeout(pause);
+        }
+    }
+
+    /// The server answered: whatever waits in the queue goes now, not when its pause is over.
+    fn online(&self) {
+        if link::server(link::Server::Online) {
+            self.queue.hurry(Utc::now());
+            let _ = self.upload_wake.send(());
         }
     }
 
@@ -384,8 +588,13 @@ impl Agent {
             }
             seen.push_back(cmd.id);
 
-            if cmd.expires_at <= Utc::now() {
-                tracing::info!(id = cmd.id, name = %cmd.name, "command expired, skipped");
+            if cmd.expires_at <= link::now() {
+                tracing::warn!(id = cmd.id, name = %cmd.name, "command expired, skipped");
+                self.report(
+                    &cmd,
+                    false,
+                    serde_json::json!({ "error": "command expired", "code": "expired" }),
+                );
                 continue;
             }
             tracing::info!(id = cmd.id, name = %cmd.name, "running command");
@@ -393,10 +602,12 @@ impl Agent {
         }
     }
 
-    fn report(&self, cmd: &Command, ok: bool, result: serde_json::Value) {
-        if let Err(e) = self.api.result(cmd.id, ok, &result) {
-            tracing::warn!(id = cmd.id, "cannot report command result: {e}");
-        }
+    /// True when the server has the answer.
+    fn report(&self, cmd: &Command, ok: bool, result: serde_json::Value) -> bool {
+        self.api
+            .result(cmd.id, ok, &result)
+            .inspect_err(|e| tracing::warn!(id = cmd.id, "cannot report command result: {e}"))
+            .is_ok()
     }
 
     fn execute(&self, cmd: &Command) {
@@ -410,7 +621,8 @@ impl Agent {
                 ) {
                     Ok(d) => d,
                     Err(code) => {
-                        return self.report(cmd, false, serde_json::json!({ "error": code }));
+                        self.report(cmd, false, serde_json::json!({ "error": code }));
+                        return;
                     }
                 };
                 let (tx, rx) = mpsc::channel();
@@ -427,11 +639,13 @@ impl Agent {
                 };
                 crate::devices::set_error(&device.uid, outcome.as_ref().err().cloned());
                 match outcome {
-                    Ok(scan_id) => self.report(
-                        cmd,
-                        true,
-                        serde_json::json!({ "scan_id": scan_id, "device": device.uid }),
-                    ),
+                    Ok(scan_id) => {
+                        self.report(
+                            cmd,
+                            true,
+                            serde_json::json!({ "scan_id": scan_id, "device": device.uid }),
+                        );
+                    }
                     Err(e) => {
                         let body = match crate::capture::busy(&e) {
                             Some(holder) => {
@@ -439,32 +653,36 @@ impl Agent {
                             }
                             None => serde_json::json!({ "error": e }),
                         };
-                        self.report(cmd, false, body)
+                        self.report(cmd, false, body);
                     }
                 }
             }
-            "status" => self.report(cmd, true, self.status()),
+            "status" => {
+                self.report(cmd, true, self.status());
+            }
             "update" => match updater::install_latest() {
                 Ok(Some(v)) => {
                     self.report(cmd, true, serde_json::json!({ "updated_to": v }));
-                    updater::restart();
+                    supervisor::restart("update command", false);
                 }
-                Ok(None) => self.report(
-                    cmd,
-                    true,
-                    serde_json::json!({ "up_to_date": env!("CARGO_PKG_VERSION") }),
-                ),
-                Err(e) => self.report(cmd, false, serde_json::json!({ "error": e.to_string() })),
+                Ok(None) => {
+                    let body = serde_json::json!({ "up_to_date": env!("CARGO_PKG_VERSION") });
+                    self.report(cmd, true, body);
+                }
+                Err(e) => {
+                    self.report(cmd, false, serde_json::json!({ "error": e.to_string() }));
+                }
             },
             "restart" => {
-                self.report(cmd, true, serde_json::json!({}));
-                updater::restart();
+                // Unanswered, the command would come again after the restart, and again.
+                if self.report(cmd, true, serde_json::json!({})) {
+                    supervisor::restart("command", false);
+                }
             }
-            other => self.report(
-                cmd,
-                false,
-                serde_json::json!({ "error": format!("unknown command {other}") }),
-            ),
+            other => {
+                let body = serde_json::json!({ "error": format!("unknown command {other}") });
+                self.report(cmd, false, body);
+            }
         }
     }
 
@@ -477,23 +695,26 @@ impl Agent {
     fn heartbeat_loop(&self) {
         let every = Duration::from_secs(self.cfg.server.heartbeat_minutes * 60);
         loop {
+            // A single miss must not show "offline" until the next regular beat.
+            let mut pause = every;
             match self.api.heartbeat(&self.status()) {
                 Ok(commands) => {
-                    crate::link::server(crate::link::Server::Online);
+                    self.online();
                     self.deliver(commands)
                 }
                 Err(ApiError::Unauthorized) => {
-                    crate::link::server(crate::link::Server::Revoked);
+                    link::server(link::Server::Revoked);
                     tracing::error!(
                         "heartbeat refused: the agent was revoked or paired again; run `RoomsClient pair <code>`"
                     )
                 }
                 Err(e) => {
-                    crate::link::server(crate::link::Server::Offline(e.to_string()));
-                    tracing::warn!("heartbeat failed: {e}")
+                    link::server(link::Server::Offline(e.to_string()));
+                    tracing::warn!("heartbeat failed: {e}");
+                    pause = every.min(Duration::from_secs(30));
                 }
             }
-            std::thread::sleep(every);
+            std::thread::sleep(pause);
         }
     }
 
@@ -516,17 +737,24 @@ impl Agent {
     fn stream_loop(&self) {
         let mut pause = Duration::from_secs(2);
         loop {
+            let started = Instant::now();
             match self.listen_once() {
                 Ok(()) => pause = Duration::from_secs(2),
                 Err(ApiError::Unauthorized) => {
-                    crate::link::server(crate::link::Server::Revoked);
+                    link::server(link::Server::Revoked);
                     tracing::error!("stream refused: agent is not authorized");
                     pause = Duration::from_secs(300);
                 }
                 Err(e) => {
-                    crate::link::server(crate::link::Server::Offline(e.to_string()));
+                    link::server(link::Server::Offline(e.to_string()));
                     tracing::warn!("command stream dropped: {e}");
-                    pause = (pause * 2).min(Duration::from_secs(60));
+                    // A stream that had been working for a while is not a server that does not answer.
+                    let before = if started.elapsed() > Duration::from_secs(60) {
+                        Duration::from_secs(1)
+                    } else {
+                        pause
+                    };
+                    pause = (before * 2).min(Duration::from_secs(60));
                 }
             }
             std::thread::sleep(pause);
@@ -537,7 +765,7 @@ impl Agent {
         let ticket = self.api.stream_ticket()?;
         let res = self.api.open_stream(&ticket)?;
         tracing::info!("command stream connected");
-        crate::link::server(crate::link::Server::Online);
+        self.online();
         // Anything sent while we were away.
         self.deliver(self.api.commands()?);
 
